@@ -490,6 +490,25 @@ def jstream_videos(page_url):
     return videos
 
 
+def is_registration_webcast(url):
+    """OpenExchange event pages / Knovio players: viewing needs the user's own registration, and the media URL
+    is requested inside a nested cross-origin player, so neither this server nor the bookmarklet can see it."""
+    host = (urlparse(url).hostname or "").lower()
+    return host.endswith(("open-exchange.net", "knowledgevision.com", "knovio.com")) and not kind(url)
+
+
+REGISTRATION_WEBCAST_HELP = (
+    "このページは**登録制のWebcast（OpenExchange／Knovio）**です。音声はログインした人のブラウザの中の、"
+    "さらに別ドメインの枠の中で読み込まれるため、このアプリからもブックマークレットからも見えません。\n\n"
+    "次の手順で取り込めます（2〜3分）：\n"
+    "1. Chromeでページを開き、ご自身で登録（またはSign In）して、Webcastの再生を始めます。\n"
+    "2. `⌥⌘I`（Option＋Command＋I）で開発者ツールを開き、**Network**タブのフィルタ欄に `m3u8` と入力します。\n"
+    "3. 一覧の**一番上の行**（`sequence_…m3u8` など）を右クリック →「Copy」→「Copy URL」。\n"
+    "4. コピーしたURLを、このアプリの「URL」欄に貼って「文字起こし開始」を押します。\n\n"
+    "URLには有効期限があるので、コピーしたらその日のうちに処理してください。"
+)
+
+
 def is_chotline(url):
     host = (urlparse(url).hostname or "").lower()
     return host == "c-hotline.net" or host.endswith(".c-hotline.net")
@@ -743,6 +762,7 @@ def hls_parallel_get(url, out_path, referer=None, workers=8):
     Some CDNs (e.g. Qumu) answer each segment quickly but ffmpeg fetches them one by one with new
     connections, so a 30-minute call took 20+ minutes. Encrypted / fMP4 playlists are left to ffmpeg."""
     import concurrent.futures
+    import shutil
     import threading
     headers = {"User-Agent": UA, "Referer": referer or url}
     playlist = requests.get(url, headers=headers, timeout=20)
@@ -764,33 +784,81 @@ def hls_parallel_get(url, out_path, referer=None, workers=8):
         return hls_parallel_get(min(variants)[1], out_path, referer=referer or url, workers=workers)
     if "#EXT-X-MAP" in text or re.search(r"#EXT-X-KEY:(?!.*METHOD=NONE)", text) or "#EXT-X-ENDLIST" not in text:
         raise RuntimeError("fMP4 / encrypted / live playlist")
-    segments = [urljoin(playlist.url, line.strip()) for line in text.splitlines()
-                if line.strip() and not line.startswith("#")]
-    if not segments:
+    # Segments as (url, Range header or None). With #EXT-X-BYTERANGE (e.g. Knovio) every "segment" is a slice of
+    # one big file: fetching each URL whole would download that file hundreds of times (this crashed the Cloud app).
+    # So merge the slices of each file into one ranged request per file.
+    entries, pending, next_offset = [], None, {}
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("#EXT-X-BYTERANGE:"):
+            pending = line.split(":", 1)[1]
+        elif line and not line.startswith("#"):
+            seg = urljoin(playlist.url, line)
+            if pending:
+                length, _, offset = pending.partition("@")
+                start = int(offset) if offset else next_offset.get(seg, 0)
+                end = start + int(length) - 1
+                next_offset[seg] = end + 1
+                entries.append((seg, start, end))
+            else:
+                entries.append((seg, None, None))
+            pending = None
+    if not entries:
         raise RuntimeError("no segments")
+    segments, spans = [], {}
+    for seg, start, end in entries:
+        if start is None:
+            segments.append((seg, None))
+        elif seg not in spans:
+            spans[seg] = [start, end]
+            segments.append((seg, spans[seg]))
+        else:
+            spans[seg][0] = min(spans[seg][0], start)
+            spans[seg][1] = max(spans[seg][1], end)
+    segments = [(seg, f"bytes={span[0]}-{span[1]}" if span else None) for seg, span in segments]
     local = threading.local()
 
+    # Each segment streams straight to its own file: never hold the video in RAM (Streamlit Cloud has ~1 GB).
+    parts_dir = out_path.parent / (out_path.stem + "_hls_parts")
+    parts_dir.mkdir(exist_ok=True)
+    limit = 1_500_000_000
+    received = [0]
+    lock = threading.Lock()
+
     def fetch(item):
-        index, seg = item
+        index, (seg, byte_range) = item
         session = getattr(local, "session", None) or requests.Session()
         local.session = session
+        target = parts_dir / f"{index:06d}.ts"
         for attempt in range(4):
             try:
-                r = session.get(seg, headers=headers, timeout=(15, 60))
-                r.raise_for_status()
-                return index, r.content
+                with session.get(seg, headers=dict(headers, **({"Range": byte_range} if byte_range else {})),
+                                 timeout=(15, 120), stream=True) as r:
+                    r.raise_for_status()
+                    with target.open("wb") as f:
+                        for block in r.iter_content(chunk_size=256 * 1024):
+                            f.write(block)
+                            with lock:
+                                received[0] += len(block)
+                                if received[0] > limit:
+                                    raise MemoryError("配信が1.5GBを超えたため中断しました。")
+                return target
+            except MemoryError:
+                raise
             except Exception:
                 if attempt == 3:
                     raise
     joined = out_path.with_suffix(".source.ts")
-    parts = [None] * len(segments)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        for index, data in pool.map(fetch, enumerate(segments)):
-            parts[index] = data
-    with joined.open("wb") as f:
-        for data in parts:
-            f.write(data)
-    parts = None
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            files = list(pool.map(fetch, enumerate(segments)))
+        with joined.open("wb") as out:
+            for part in files:
+                with part.open("rb") as f:
+                    shutil.copyfileobj(f, out, 1024 * 1024)
+                part.unlink(missing_ok=True)
+    finally:
+        shutil.rmtree(parts_dir, ignore_errors=True)
     try:
         subprocess.run(["ffmpeg", "-nostdin", "-y", "-hide_banner", "-loglevel", "error", "-i", str(joined),
                         "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000", "-c:a", "libmp3lame", "-b:a", "32k",
@@ -2020,6 +2088,10 @@ if st.button("文字起こし開始", type="primary", use_container_width=True) 
                 st.caption(f"音声・動画: {q4_media['url']}")
                 audio = q4_replay_audio_get(q4_media["url"], audio)
                 source = "Captions URL → " + ("Q4 event replay" if q4_media["recording_started_at"] else "HLS")
+            elif is_registration_webcast(url):
+                status.empty()
+                st.warning(REGISTRATION_WEBCAST_HELP)
+                st.stop()
             elif is_chotline(url):
                 status.info("Company Hotlineの説明会を検出。音声の場所を取得中…")
                 chot = chotline_media(url)
